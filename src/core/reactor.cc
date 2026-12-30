@@ -426,6 +426,21 @@ reactor::do_recv_some(pollable_fd_state& fd, internal::buffer_allocator* ba) {
     });
 }
 
+future<size_t>
+reactor::do_recv_some(pollable_fd_state& fd, void* buf, size_t len) {
+    len = std::min<size_t>(len, 0x7ffff000u);
+    return fd.readable().then([this, &fd, buf, len] {
+        auto r = fd.fd.recv(buf, len, MSG_DONTWAIT);
+        if (!r) {
+            return do_recv_some(fd, buf, len);
+        }
+        if (*r > 0 && size_t(*r) == len) {
+            fd.speculate_epoll(EPOLLIN);
+        }
+        return make_ready_future<size_t>(*r);
+    });
+}
+
 #if SEASTAR_API_LEVEL < 9
 future<>
 reactor::send_all(pollable_fd_state& fd, const void* buffer, size_t len) {
@@ -590,6 +605,14 @@ future<> pollable_fd_state::connect(socket_address& sa) {
 future<temporary_buffer<char>> pollable_fd_state::recv_some(internal::buffer_allocator* ba) {
     maybe_no_more_recv();
     return engine()._backend->recv_some(*this, ba);
+}
+
+future<size_t> pollable_fd_state::recv_some(void* buf, size_t len) {
+    maybe_no_more_recv();
+    if (len == 0) {
+        return make_ready_future<size_t>(0);
+    }
+    return engine()._backend->recv_some(*this, buf, len);
 }
 
 future<size_t> pollable_fd_state::recvmsg(struct msghdr *msg) {

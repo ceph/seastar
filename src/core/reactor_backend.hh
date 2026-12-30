@@ -245,6 +245,7 @@ public:
     virtual future<size_t> send(pollable_fd_state& fd, const void* buffer, size_t len) = 0;
 #endif
     virtual future<temporary_buffer<char>> recv_some(pollable_fd_state& fd, internal::buffer_allocator* ba) = 0;
+    virtual future<size_t> recv_some(pollable_fd_state& fd, void* buf, size_t len) = 0;
 
     bool do_blocking_io() const noexcept {
         return bool(_blocking_io);
@@ -325,6 +326,7 @@ public:
     virtual future<size_t> send(pollable_fd_state& fd, const void* buffer, size_t len) override;
 #endif
     virtual future<temporary_buffer<char>> recv_some(pollable_fd_state& fd, internal::buffer_allocator* ba) override;
+    virtual future<size_t> recv_some(pollable_fd_state& fd, void* buf, size_t len) override;
 
     virtual void signal_received(int signo, siginfo_t* siginfo, void* ignore) override;
     virtual void start_tick() override;
@@ -377,6 +379,7 @@ public:
     virtual future<size_t> send(pollable_fd_state& fd, const void* buffer, size_t len) override;
 #endif
     virtual future<temporary_buffer<char>> recv_some(pollable_fd_state& fd, internal::buffer_allocator* ba) override;
+    virtual future<size_t> recv_some(pollable_fd_state& fd, void* buf, size_t len) override;
 
     virtual void signal_received(int signo, siginfo_t* siginfo, void* ignore) override;
     virtual void start_tick() override;

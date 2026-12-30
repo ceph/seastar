@@ -121,6 +121,7 @@ public:
     future<std::tuple<pollable_fd, socket_address>> accept();
     future<> connect(socket_address& sa);
     future<temporary_buffer<char>> recv_some(internal::buffer_allocator* ba);
+    future<size_t> recv_some(void* buf, size_t len);
     future<size_t> sendmsg(struct msghdr *msg);
     future<size_t> recvmsg(struct msghdr *msg);
     future<size_t> sendto(socket_address addr, const void* buf, size_t len);
@@ -211,6 +212,9 @@ public:
     }
     future<temporary_buffer<char>> recv_some(internal::buffer_allocator* ba) {
         return _s->recv_some(ba);
+    }
+    future<size_t> recv_some(void* buf, size_t len) {
+        return _s->recv_some(buf, len);
     }
     future<size_t> sendmsg(struct msghdr *msg) {
         return _s->sendmsg(msg);

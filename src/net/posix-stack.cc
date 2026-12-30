@@ -21,6 +21,7 @@
 
 
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <random>
@@ -876,6 +877,28 @@ posix_data_source_impl::allocate_buffer() {
 future<> posix_data_source_impl::close() {
     _fd.shutdown(SHUT_RD);
     return make_ready_future<>();
+}
+
+bool posix_data_source_impl::supports_read_into() const noexcept {
+    static const bool enabled = [] {
+        const char* env = std::getenv("SEASTAR_DISABLE_READ_INTO");
+        return !(env && env[0] != '\0' && env[0] != '0');
+    }();
+    return enabled && _buffer_allocator == memory::malloc_allocator;
+}
+
+future<size_t> posix_data_source_impl::read_into(char* buf, size_t max_len) {
+    if (max_len == 0) {
+        return make_ready_future<size_t>(0);
+    }
+    return _fd.recv_some(buf, max_len).then([this] (size_t n) {
+        if (n >= 4096 && _config.buffer_size < 8192) {
+            _config.buffer_size = std::min<size_t>(8192, _config.max_buffer_size);
+        }
+        auto sg_id = internal::scheduling_group_index(current_scheduling_group());
+        bytes_received[sg_id] += n;
+        return n;
+    });
 }
 
 #if SEASTAR_API_LEVEL >= 9
