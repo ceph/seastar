@@ -35,6 +35,7 @@
 
 #pragma once
 
+#include <stdexcept>
 #include <seastar/core/future.hh>
 #include <seastar/core/coroutine.hh>
 #include <seastar/core/temporary_buffer.hh>
@@ -67,6 +68,10 @@ public:
     virtual future<temporary_buffer<char>> get() = 0;
     virtual future<temporary_buffer<char>> skip(uint64_t n);
     virtual future<> close() { return make_ready_future<>(); }
+    virtual bool supports_read_into() const noexcept { return false; }
+    virtual future<size_t> read_into(char* /*buf*/, size_t /*max_len*/) {
+        return make_exception_future<size_t>(std::logic_error("read_into not supported"));
+    }
 };
 
 class data_source {
@@ -86,6 +91,16 @@ public:
             return _dsi->get();
         } catch (...) {
             return current_exception_as_future<tmp_buf>();
+        }
+    }
+    bool supports_read_into() const noexcept {
+        return _dsi && _dsi->supports_read_into();
+    }
+    future<size_t> read_into(char* buf, size_t max_len) noexcept {
+        try {
+            return _dsi->read_into(buf, max_len);
+        } catch (...) {
+            return current_exception_as_future<size_t>();
         }
     }
     future<tmp_buf> skip(uint64_t n) noexcept {

@@ -479,6 +479,8 @@ private:
 
     future<temporary_buffer<char>>
     do_recv_some(pollable_fd_state& fd, internal::buffer_allocator* ba);
+    future<size_t>
+    do_recv_some(pollable_fd_state& fd, void* buf, size_t len);
 
     void configure(const reactor_options& opts);
     int do_run();

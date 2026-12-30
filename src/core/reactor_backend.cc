@@ -798,6 +798,11 @@ reactor_backend_aio::recv_some(pollable_fd_state& fd, internal::buffer_allocator
     return _r.do_recv_some(fd, ba);
 }
 
+future<size_t>
+reactor_backend_aio::recv_some(pollable_fd_state& fd, void* buf, size_t len) {
+    return _r.do_recv_some(fd, buf, len);
+}
+
 void reactor_backend_aio::start_tick() {
     _preempting_io.start_tick();
 }
@@ -1199,6 +1204,11 @@ reactor_backend_epoll::writev(pollable_fd_state& fd, std::span<iovec> iovs) {
 future<temporary_buffer<char>>
 reactor_backend_epoll::recv_some(pollable_fd_state& fd, internal::buffer_allocator* ba) {
     return _r.do_recv_some(fd, ba);
+}
+
+future<size_t>
+reactor_backend_epoll::recv_some(pollable_fd_state& fd, void* buf, size_t len) {
+    return _r.do_recv_some(fd, buf, len);
 }
 
 void
@@ -2055,6 +2065,39 @@ public:
         auto req = internal::io_request::make_recv(fd.fd.get(), desc->get_write(), desc->get_size(), 0);
         return submit_request(std::move(desc), std::move(req));
     }
+
+    virtual future<size_t> recv_some(pollable_fd_state& fd, void* buf, size_t len) override {
+        len = std::min<size_t>(len, 0x7ffff000u);
+        if (fd.take_speculation(POLLIN)) {
+            try {
+                auto r = fd.fd.recv(buf, len, MSG_DONTWAIT);
+                if (r) {
+                    if (*r > 0 && size_t(*r) == len) {
+                        fd.speculate_epoll(EPOLLIN);
+                    }
+                    return make_ready_future<size_t>(*r);
+                }
+            } catch (...) {
+                return current_exception_as_future<size_t>();
+            }
+        }
+        class recv_into_completion final : public sized_promise_completion_base {
+            pollable_fd_state& _fd;
+            size_t _len;
+        public:
+            recv_into_completion(pollable_fd_state& fd, size_t len)
+                : _fd(fd), _len(len) {}
+            void complete(size_t bytes) noexcept final {
+                if (bytes > 0 && bytes == _len) {
+                    _fd.speculate_epoll(EPOLLIN);
+                }
+                sized_promise_completion_base::complete(bytes);
+            }
+        };
+        auto desc = std::make_unique<recv_into_completion>(fd, len);
+        auto req = internal::io_request::make_recv(fd.fd.get(), buf, len, 0);
+        return submit_request(std::move(desc), std::move(req));
+    }
 };
 
 /// Helper functions that manage the lifecycle and configuration of asymmetric io_uring backend
@@ -2531,6 +2574,13 @@ public:
     virtual future<temporary_buffer<char>> recv_some(pollable_fd_state& fd, internal::buffer_allocator* ba) override {
         auto desc = std::make_unique<read_completion_base>(ba->allocate_buffer());
         auto req = internal::io_request::make_recv(fd.fd.get(), desc->get_write(), desc->get_size(), 0);
+        return submit_request(std::move(desc), std::move(req));
+    }
+
+    virtual future<size_t> recv_some(pollable_fd_state& fd, void* buf, size_t len) override {
+        len = std::min<size_t>(len, 0x7ffff000u);
+        auto desc = std::make_unique<sized_promise_completion_base>();
+        auto req = internal::io_request::make_recv(fd.fd.get(), buf, len, 0);
         return submit_request(std::move(desc), std::move(req));
     }
 

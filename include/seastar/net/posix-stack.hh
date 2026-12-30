@@ -137,6 +137,8 @@ public:
     }
     future<temporary_buffer<char>> get() override;
     future<> close() override;
+    bool supports_read_into() const noexcept override;
+    future<size_t> read_into(char* buf, size_t max_len) override;
 };
 
 class posix_data_sink_impl : public data_sink_impl {

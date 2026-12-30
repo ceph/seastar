@@ -188,10 +188,33 @@ input_stream<CharType>::read_exactly_part(size_t n) noexcept {
             }
         }
 
-        // _buf is now empty
+        // _buf is now empty; release its backing allocation before awaiting I/O.
+        _buf = {};
+        if constexpr (sizeof(CharType) == 1) {
+            if (n - completed >= 4096 && _fd.supports_read_into()) {
+                size_t got = co_await _fd.read_into(
+                    reinterpret_cast<char*>(out.get_write() + completed),
+                    n - completed);
+                SEASTAR_ASSERT(got <= n - completed);
+                if (got == 0) {
+                    _eof = true;
+                    if (completed == 0) {
+                        co_return tmp_buf{};
+                    }
+                    out.trim(completed);
+                    break;
+                }
+                completed += got;
+                continue;
+            }
+        }
+
         temporary_buffer<CharType> buf = co_await _fd.get();
         if (buf.size() == 0) {
             _eof = true;
+            if (completed == 0) {
+                co_return tmp_buf{};
+            }
             out.trim(completed);
             break;
         }
@@ -215,6 +238,11 @@ input_stream<CharType>::read_exactly(size_t n) noexcept {
         // buffer is empty: if already at EOF return empty, otherwise grab one and retry
         if (_eof) {
             return make_ready_future<tmp_buf>();
+        }
+        if constexpr (sizeof(CharType) == 1) {
+            if (n >= 16384 && _fd.supports_read_into()) {
+                return read_exactly_part(n);
+            }
         }
         return _fd.get().then([this, n] (auto buf) mutable {
             if (buf.size() == 0) {
