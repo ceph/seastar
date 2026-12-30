@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <exception>
 
 namespace seastar {
@@ -33,5 +34,8 @@ protected:
      ~kernel_completion() = default;
 public:
     virtual void complete_with(ssize_t res) = 0;
+    virtual void complete_with_flags(ssize_t res, uint32_t /*flags*/) {
+        complete_with(res);
+    }
 };
 }

@@ -482,6 +482,61 @@ future<> pollable_fd_state::send_all(std::span<iovec> iovs) {
     });
 }
 
+future<> pollable_fd_state::send_all(std::span<iovec> iovs, size_t total, deleter del) {
+    auto& backend = *engine()._backend;
+    if (!zc_send_disabled && backend.supports_sendmsg_zc() && total >= backend.sendmsg_zc_threshold()) {
+        return send_all_zc(iovs, total, std::move(del));
+    }
+    return send_all(iovs).finally([del = std::move(del)] {});
+}
+
+future<> pollable_fd_state::send_all_zc(std::span<iovec> iovs, size_t total, deleter del) {
+    auto& backend = *engine()._backend;
+    return backend.sendmsg_zc(*this, iovs, total, del.share()).then_wrapped(
+        [this, iovs, total, del = std::move(del)] (future<size_t> f) mutable -> future<> {
+            if (f.failed()) {
+                try {
+                    std::rethrow_exception(f.get_exception());
+                } catch (const std::system_error& e) {
+                    const auto ec = e.code();
+                    if (ec == std::errc::operation_not_supported ||
+                        ec == std::errc::address_family_not_supported ||
+                        ec == std::errc::invalid_argument ||
+                        ec == std::errc::no_protocol_option) {
+                        zc_send_disabled = true;
+                        return send_all(iovs).finally([del = std::move(del)] {});
+                    }
+                    if (ec == std::errc::no_buffer_space ||
+                        ec == std::errc::not_enough_memory) {
+                        return send_all(iovs).finally([del = std::move(del)] {});
+                    }
+                    if (ec == std::errc::resource_unavailable_try_again) {
+                        return writeable().then([this, iovs, total, del = std::move(del)] () mutable {
+                            return send_all_zc(iovs, total, std::move(del));
+                        });
+                    }
+                    return current_exception_as_future<>();
+                } catch (...) {
+                    return current_exception_as_future<>();
+                }
+            }
+            const size_t size = f.get();
+            if (size == 0) {
+                return make_exception_future<>(
+                    std::system_error(EPIPE, std::system_category(), "sendmsg_zc returned 0"));
+            }
+            auto niovs = internal::iovec_trim_front(iovs, size);
+            if (niovs.empty()) {
+                return make_ready_future<>();
+            }
+            const size_t rem = total > size ? total - size : internal::iovec_len(niovs);
+            if (!zc_send_disabled && rem >= engine()._backend->sendmsg_zc_threshold()) {
+                return send_all_zc(niovs, rem, std::move(del));
+            }
+            return send_all(niovs).finally([del = std::move(del)] {});
+        });
+}
+
 future<> pollable_fd_state::write_all(std::span<iovec> iovs) {
     return write_some(iovs).then([this, iovs] (size_t size) {
         auto niovs = internal::iovec_trim_front(iovs, size);

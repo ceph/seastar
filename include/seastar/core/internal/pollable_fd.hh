@@ -21,6 +21,7 @@
 
 #pragma once
 
+#include <seastar/core/deleter.hh>
 #include <seastar/core/future.hh>
 #include <seastar/core/posix.hh>
 #include <seastar/util/bool_class.hh>
@@ -89,6 +90,7 @@ public:
     int events_requested = 0; // wanted by pollin/pollout promises
     int events_epoll = 0;     // installed in epoll
     int events_known = 0;     // returned from epoll
+    bool zc_send_disabled = false;
 
     friend class reactor;
     friend class pollable_fd;
@@ -104,6 +106,8 @@ public:
     future<size_t> send_some(std::span<iovec> iovs);
     future<size_t> write_some(std::span<iovec> iovs);
     future<> send_all(std::span<iovec> iovs);
+    future<> send_all(std::span<iovec> iovs, size_t total, deleter del);
+    future<> send_all_zc(std::span<iovec> iovs, size_t total, deleter del);
     future<> write_all(std::span<iovec> iovs);
 #else
     future<size_t> write_some(net::packet& p);
@@ -169,6 +173,9 @@ public:
     }
     future<> send_all(std::span<iovec> iov) {
         return _s->send_all(iov);
+    }
+    future<> send_all(std::span<iovec> iov, size_t total, deleter del) {
+        return _s->send_all(iov, total, std::move(del));
     }
     future<> write_all(std::span<iovec> iov) {
         return _s->write_all(iov);

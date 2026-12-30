@@ -86,7 +86,7 @@ namespace seastar {
 
 namespace internal {
 
-std::pair<size_t, deleter> wrapped_iovecs::populate(std::span<temporary_buffer<char>> bufs) {
+std::pair<size_t, deleter> wrapped_iovecs::populate_detached(std::span<temporary_buffer<char>> bufs) {
     size_t total = 0;
     deleter del;
 
@@ -97,13 +97,20 @@ std::pair<size_t, deleter> wrapped_iovecs::populate(std::span<temporary_buffer<c
     v.reserve(bufs.size());
     for (auto&& buf : bufs) {
         auto b = std::move(buf);
-        total += b.size();
-        v.push_back({ .iov_base = b.get_write(), .iov_len = b.size() });
+        if (b.size() > 0) {
+            total += b.size();
+            v.push_back({ .iov_base = b.get_write(), .iov_len = b.size() });
+        }
         deleter d = b.release();
         d.append(std::move(del));
         del = std::move(d);
     }
 
+    return std::make_pair(total, std::move(del));
+}
+
+std::pair<size_t, deleter> wrapped_iovecs::populate(std::span<temporary_buffer<char>> bufs) {
+    auto [ total, del ] = populate_detached(bufs);
     return std::make_pair(total, make_deleter(std::move(del), [this] { v.clear(); }));
 }
 
@@ -873,10 +880,14 @@ future<> posix_data_source_impl::close() {
 
 #if SEASTAR_API_LEVEL >= 9
 future<> posix_data_sink_impl::put(std::span<temporary_buffer<char>> bufs) {
-    auto [ total, del ] = _vecs.populate(bufs);
+    auto [ total, del ] = _vecs.populate_detached(bufs);
+    if (total == 0) {
+        _vecs.v.clear();
+        return make_ready_future<>();
+    }
     auto sg_id = internal::scheduling_group_index(current_scheduling_group());
     bytes_sent[sg_id] += total;
-    return _fd.send_all(_vecs.v).finally([del = std::move(del)] {} );
+    return _fd.send_all(_vecs.v, total, std::move(del)).finally([this] { _vecs.v.clear(); });
 }
 #else
 future<>

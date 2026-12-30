@@ -36,7 +36,7 @@ namespace internal {
 
 class io_request {
 public:
-    enum class operation : char { read, readv, write, writev, fdatasync, recv, recvmsg, send, sendmsg, accept, connect, poll_add, poll_remove, cancel };
+    enum class operation : char { read, readv, write, writev, fdatasync, recv, recvmsg, send, sendmsg, sendmsg_zc, accept, connect, poll_add, poll_remove, cancel };
 private:
     // the upper layers give us void pointers, but storing void pointers here is just
     // dangerous. The constructors seem to be happy to convert other pointers to void*,
@@ -199,6 +199,17 @@ public:
         return req;
     }
 
+    static io_request make_sendmsg_zc(int fd, ::msghdr* msg, int flags) {
+        io_request req;
+        req._sendmsg = {
+          .op = operation::sendmsg_zc,
+          .fd = fd,
+          .msghdr = msg,
+          .flags = flags,
+        };
+        return req;
+    }
+
     static io_request make_write(int fd, uint64_t pos, const void* address, size_t size, bool nowait_works) {
         io_request req;
         req._write = {
@@ -305,6 +316,7 @@ public:
         case operation::writev:
         case operation::send:
         case operation::sendmsg:
+        case operation::sendmsg_zc:
             return true;
         default:
             return false;
@@ -337,7 +349,7 @@ public:
         if constexpr (Op == operation::send) {
             return _send;
         }
-        if constexpr (Op == operation::sendmsg) {
+        if constexpr (Op == operation::sendmsg || Op == operation::sendmsg_zc) {
             return _sendmsg;
         }
         if constexpr (Op == operation::write) {

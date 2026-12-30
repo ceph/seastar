@@ -40,6 +40,7 @@ namespace internal {
 struct wrapped_iovecs {
     std::vector<iovec> v;
     std::pair<size_t, deleter> populate(std::span<temporary_buffer<char>> bufs);
+    std::pair<size_t, deleter> populate_detached(std::span<temporary_buffer<char>> bufs);
 
     wrapped_iovecs() = default;
     wrapped_iovecs(const wrapped_iovecs&) = delete;

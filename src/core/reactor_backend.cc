@@ -21,6 +21,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <memory>
 #include <optional>
@@ -1395,6 +1396,17 @@ prepare_sqe(io_uring_sqe* sqe, const internal::io_request& req, io_completion* c
             ::io_uring_prep_sendmsg(sqe, op.fd, op.msghdr, op.flags);
             break;
         }
+        case o::sendmsg_zc: {
+#if defined(IORING_CQE_F_NOTIF) && defined(IORING_SEND_ZC_REPORT_USAGE)
+            const auto& op = req.as<io_request::operation::sendmsg_zc>();
+            ::io_uring_prep_sendmsg_zc(sqe, op.fd, op.msghdr, op.flags);
+            sqe->ioprio |= IORING_SEND_ZC_REPORT_USAGE;
+            break;
+#else
+            seastar_logger.error("IORING_OP_SENDMSG_ZC not supported by liburing");
+            abort();
+#endif
+        }
         case o::accept: {
             const auto& op = req.as<io_request::operation::accept>();
             ::io_uring_prep_accept(sqe, op.fd, op.sockaddr, op.socklen_ptr, op.flags);
@@ -1425,14 +1437,24 @@ protected:
 private:
     bool _did_work_while_getting_sqe = false;
     bool _has_pending_submissions = false;
+    bool _has_sendmsg_zc = false;
+    bool _ignore_zc_copied = false;
+    size_t _sendmsg_zc_threshold = 16384;
+    size_t _in_flight_zc_notifs = 0;
     file_desc _hrtimer_timerfd;
     preempt_io_context _preempt_io_context;
+
+    struct zc_socket_state {
+        bool disabled = false;
+        uint8_t copied_streak = 0;
+    };
 
     class uring_pollable_fd_state : public pollable_fd_state {
         pollable_fd_state_completion _completion_pollin;
         pollable_fd_state_completion _completion_pollout;
         pollable_fd_state_completion _completion_pollrdhup;
     public:
+        lw_shared_ptr<zc_socket_state> zc_state;
         explicit uring_pollable_fd_state(file_desc desc, speculation speculate)
                 : pollable_fd_state(std::move(desc), std::move(speculate)) {
         }
@@ -1628,6 +1650,95 @@ protected:
         }
     };
 
+    class sendmsg_zc_completion final : public io_completion {
+        promise<size_t> _result;
+        ::msghdr _mh = {};
+        const size_t _to_write;
+        pollable_fd_state* _fd_for_spec;
+        deleter _del;
+        size_t* _in_flight_notifs;
+        lw_shared_ptr<zc_socket_state> _zc_state;
+        bool _result_delivered = false;
+        bool _awaiting_notif = false;
+        bool _notif_received = false;
+    public:
+        sendmsg_zc_completion(pollable_fd_state* fd_for_spec, std::span<iovec> iovs, size_t len, deleter del,
+                              size_t* in_flight_notifs, lw_shared_ptr<zc_socket_state> zc_state)
+            : _to_write(len)
+            , _fd_for_spec(fd_for_spec)
+            , _del(std::move(del))
+            , _in_flight_notifs(in_flight_notifs)
+            , _zc_state(std::move(zc_state)) {
+            _mh.msg_iov = iovs.data();
+            _mh.msg_iovlen = std::min<size_t>(iovs.size(), IOV_MAX);
+        }
+        ::msghdr* msghdr() {
+            return &_mh;
+        }
+        future<size_t> get_future() {
+            return _result.get_future();
+        }
+        void complete(size_t bytes) noexcept final {
+            SEASTAR_ASSERT(!_result_delivered);
+            _result_delivered = true;
+            _mh.msg_iov = nullptr;
+            _mh.msg_iovlen = 0;
+            auto* fd = std::exchange(_fd_for_spec, nullptr);
+            if (fd && bytes == _to_write) {
+                fd->speculate_epoll(EPOLLOUT);
+            }
+            _result.set_value(bytes);
+            if (!_awaiting_notif || _notif_received) {
+                delete this;
+            }
+        }
+        void set_exception(std::exception_ptr eptr) noexcept final {
+            SEASTAR_ASSERT(!_result_delivered);
+            _result_delivered = true;
+            _mh.msg_iov = nullptr;
+            _mh.msg_iovlen = 0;
+            _fd_for_spec = nullptr;
+            _result.set_exception(std::move(eptr));
+            if (!_awaiting_notif || _notif_received) {
+                delete this;
+            }
+        }
+        void complete_with_flags(ssize_t res, uint32_t flags) final {
+#ifdef IORING_CQE_F_NOTIF
+            if (flags & IORING_CQE_F_NOTIF) {
+                _notif_received = true;
+                if (_awaiting_notif) {
+                    --(*_in_flight_notifs);
+                }
+#ifdef IORING_NOTIF_USAGE_ZC_COPIED
+                if (_zc_state) {
+                    if (static_cast<uint32_t>(res) & IORING_NOTIF_USAGE_ZC_COPIED) {
+                        if (++_zc_state->copied_streak >= 4) {
+                            _zc_state->disabled = true;
+                        }
+                    } else {
+                        _zc_state->copied_streak = 0;
+                    }
+                }
+#endif
+                if (_result_delivered) {
+                    delete this;
+                }
+                return;
+            }
+#endif
+#ifdef IORING_CQE_F_MORE
+            if (flags & IORING_CQE_F_MORE) {
+                _awaiting_notif = true;
+                if (!_notif_received) {
+                    ++(*_in_flight_notifs);
+                }
+            }
+#endif
+            io_completion::complete_with(res);
+        }
+    };
+
     class send_completion_base : public sized_promise_completion_base {
     protected:
         const size_t _to_write;
@@ -1691,6 +1802,12 @@ protected:
         for (auto p = buf; p != buf + nr; ++p) {
             auto cqe = *p;
             auto completion = reinterpret_cast<kernel_completion*>(cqe->user_data);
+#if defined(IORING_CQE_F_MORE) && defined(IORING_CQE_F_NOTIF)
+            if (__builtin_expect(cqe->flags & (IORING_CQE_F_MORE | IORING_CQE_F_NOTIF), 0)) {
+                completion->complete_with_flags(cqe->res, cqe->flags);
+                continue;
+            }
+#endif
             completion->complete_with(cqe->res);
         }
     }
@@ -1732,9 +1849,99 @@ public:
         // expired when it really hasn't, we don't want to block in read(tfd, ...).
         auto tfd = _r._task_quota_timer.get();
         ::fcntl(tfd, F_SETFL, ::fcntl(tfd, F_GETFL) | O_NONBLOCK);
+#if defined(IORING_CQE_F_NOTIF) && defined(IORING_SEND_ZC_REPORT_USAGE)
+        const char* disable_zc = std::getenv("SEASTAR_DISABLE_SENDMSG_ZC");
+        if (!disable_zc || disable_zc[0] == '\0' || disable_zc[0] == '0') {
+            if (auto* probe = ::io_uring_get_probe_ring(&_uring)) {
+                _has_sendmsg_zc = io_uring_opcode_supported(probe, IORING_OP_SENDMSG_ZC);
+                ::io_uring_free_probe(probe);
+            }
+            if (const char* thr = std::getenv("SEASTAR_SENDMSG_ZC_THRESHOLD")) {
+                if (thr[0] != '\0' && thr[0] != '-') {
+                    char* end = nullptr;
+                    unsigned long long v = std::strtoull(thr, &end, 10);
+                    if (end && end != thr && *end == '\0' && v > 0) {
+                        _sendmsg_zc_threshold = static_cast<size_t>(v);
+                    }
+                }
+            }
+            const char* ignore_copied = std::getenv("SEASTAR_SENDMSG_ZC_IGNORE_COPIED");
+            if (ignore_copied && ignore_copied[0] != '\0' && ignore_copied[0] != '0') {
+                _ignore_zc_copied = true;
+            }
+            if (_has_sendmsg_zc && _r._id == 0) {
+                seastar_logger.info("io_uring IORING_OP_SENDMSG_ZC enabled (threshold={}B)",
+                                    _sendmsg_zc_threshold);
+            }
+        }
+#endif
     }
     ~reactor_backend_uring_base() override {
+#ifdef IORING_CQE_F_NOTIF
+        // Drain ONLY IORING_CQE_F_NOTIF CQEs here because reactor members
+        // (_timers, _task_queues, etc.) are already destroyed before _backend.
+        auto drain_notif_cqes = [this] {
+            struct ::io_uring_cqe* buf[uring::QUEUE_LEN];
+            while (auto n = ::io_uring_peek_batch_cqe(&_uring, buf, uring::QUEUE_LEN)) {
+                for (unsigned i = 0; i < n; ++i) {
+                    if (buf[i]->flags & IORING_CQE_F_NOTIF) {
+                        auto completion = reinterpret_cast<kernel_completion*>(buf[i]->user_data);
+                        completion->complete_with_flags(buf[i]->res, buf[i]->flags);
+                    }
+                }
+                ::io_uring_cq_advance(&_uring, n);
+            }
+        };
+        for (int tries = 0; _in_flight_zc_notifs > 0 && tries < 100; ++tries) {
+            drain_notif_cqes();
+            if (_in_flight_zc_notifs > 0) {
+                ::io_uring_cqe* cqe = nullptr;
+                struct __kernel_timespec ts = { .tv_sec = 0, .tv_nsec = 10'000'000 };
+                if (::io_uring_wait_cqe_timeout(&_uring, &cqe, &ts) == 0) {
+                    drain_notif_cqes();
+                }
+            }
+        }
+        if (_in_flight_zc_notifs > 0) {
+            seastar_logger.warn("~reactor_backend_uring_base: {} in-flight SENDMSG_ZC notifs remaining",
+                                _in_flight_zc_notifs);
+        }
+#endif
         ::io_uring_queue_exit(&_uring);
+    }
+    bool supports_sendmsg_zc() const noexcept override {
+        return _has_sendmsg_zc;
+    }
+    size_t sendmsg_zc_threshold() const noexcept override {
+        return _sendmsg_zc_threshold;
+    }
+protected:
+    future<size_t> do_sendmsg_zc(pollable_fd_state& fd, bool speculate, std::span<iovec> iovs, size_t len, deleter del) {
+        auto* ufd = static_cast<uring_pollable_fd_state*>(&fd);
+        if (!_has_sendmsg_zc || (ufd->zc_state && ufd->zc_state->disabled)) {
+            if (ufd->zc_state && ufd->zc_state->disabled) {
+                fd.zc_send_disabled = true;
+            }
+            return sendmsg(fd, iovs, len).finally([del = std::move(del)] {});
+        }
+        if (speculate) {
+            std::ignore = fd.take_speculation(EPOLLOUT);
+        }
+        lw_shared_ptr<zc_socket_state> zc_state;
+        if (!_ignore_zc_copied) {
+            if (!ufd->zc_state) {
+                ufd->zc_state = make_lw_shared<zc_socket_state>();
+            }
+            zc_state = ufd->zc_state;
+        }
+        auto desc = std::make_unique<sendmsg_zc_completion>(
+            speculate ? &fd : nullptr, iovs, len, std::move(del), &_in_flight_zc_notifs, std::move(zc_state));
+        auto req = internal::io_request::make_sendmsg_zc(fd.fd.get(), desc->msghdr(), MSG_NOSIGNAL);
+        return submit_request(std::move(desc), std::move(req));
+    }
+public:
+    future<size_t> sendmsg_zc(pollable_fd_state& fd, std::span<iovec> iovs, size_t len, deleter del) override {
+        return do_sendmsg_zc(fd, false, iovs, len, std::move(del));
     }
     virtual bool reap_kernel_completions() override {
         return do_process_kernel_completions();
@@ -1982,6 +2189,10 @@ public:
         auto desc = std::make_unique<sendmsg_completion>(fd, iovs, len);
         auto req = internal::io_request::make_sendmsg(fd.fd.get(), desc->msghdr(), MSG_NOSIGNAL);
         return submit_request(std::move(desc), std::move(req));
+    }
+
+    future<size_t> sendmsg_zc(pollable_fd_state& fd, std::span<iovec> iovs, size_t len, deleter del) final {
+        return do_sendmsg_zc(fd, true, iovs, len, std::move(del));
     }
 
     virtual future<size_t> writev(pollable_fd_state& fd, std::span<iovec> iovs) override {

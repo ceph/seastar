@@ -235,6 +235,11 @@ public:
     virtual future<size_t> recvmsg(pollable_fd_state& fd, const std::vector<iovec>& iov) = 0;
     virtual future<temporary_buffer<char>> read_some(pollable_fd_state& fd, internal::buffer_allocator* ba) = 0;
     virtual future<size_t> sendmsg(pollable_fd_state& fd, std::span<iovec> iovs, size_t len) = 0;
+    virtual bool supports_sendmsg_zc() const noexcept { return false; }
+    virtual size_t sendmsg_zc_threshold() const noexcept { return 16384; }
+    virtual future<size_t> sendmsg_zc(pollable_fd_state& fd, std::span<iovec> iovs, size_t len, deleter del) {
+        return sendmsg(fd, iovs, len).finally([del = std::move(del)] {});
+    }
     virtual future<size_t> writev(pollable_fd_state& fd, std::span<iovec> iovs) = 0;
 #if SEASTAR_API_LEVEL < 9
     virtual future<size_t> send(pollable_fd_state& fd, const void* buffer, size_t len) = 0;

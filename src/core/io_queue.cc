@@ -585,6 +585,8 @@ sstring io_request::opname() const {
         return "send";
     case io_request::operation::sendmsg:
         return "sendmsg";
+    case io_request::operation::sendmsg_zc:
+        return "sendmsg_zc";
     case io_request::operation::accept:
         return "accept";
     case io_request::operation::connect:
